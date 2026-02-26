@@ -1,0 +1,88 @@
+const express = require('express');
+const pool = require('./dbpg.js');
+const router = express.Router();
+
+function formatLocalTS(ts) {
+  const d = new Date(ts);
+  const pad = (n) => n.toString().padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:00:00`;
+}
+
+function formatLocalDate(d) {
+  const pad = (n) => n.toString().padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function pad(n) {
+  return n.toString().padStart(2, '0');
+}
+
+router.get('/', async (req, res) => {
+  try {
+    const { scno } = req.query;
+    if (!scno) {
+      return res.status(400).json({ message: "Missing scno" });
+    }
+
+    const dateQuery = `
+      SELECT DISTINCT ts::date AS dt
+      FROM ht_blp_combined
+      WHERE scno = $1
+      ORDER BY dt ASC;
+    `;
+    const dateResult = await pool.query(dateQuery, [scno]);
+
+    if (dateResult.rows.length === 0) {
+      return res.status(404).json({ message: "No data found for this SCNO" });
+    }
+
+    const dataQuery = `
+      SELECT ts, wh_imp
+      FROM ht_blp_combined
+      WHERE scno = $1
+      ORDER BY ts ASC;
+    `;
+    const result = await pool.query(dataQuery, [scno]);
+
+    const whMap = new Map();
+    for (const row of result.rows) {
+      whMap.set(formatLocalTS(row.ts), row.wh_imp);
+    }
+
+    const hourlySum = Array(24).fill(0);
+    const hourlyCount = Array(24).fill(0);
+
+    for (const r of dateResult.rows) {
+      const formattedDate = formatLocalDate(new Date(r.dt));
+
+      for (let hour = 0; hour < 24; hour++) {
+        const hourKey = `${formattedDate} ${pad(hour)}:00:00`;
+        const val = whMap.get(hourKey);
+
+        if (val !== undefined) {
+          const kWh = val / 1000;
+          hourlySum[hour] += kWh;
+          hourlyCount[hour] += 1;
+        }
+      }
+    }
+
+    const hourlyAverages = [];
+    for (let hour = 0; hour < 24; hour++) {
+      if (hourlyCount[hour] > 0) {
+        hourlyAverages.push({
+          hour: `${pad(hour)}:00`,
+          avg_consumption: (hourlySum[hour] / hourlyCount[hour]).toFixed(2)
+        });
+      }
+    }
+
+    return res.json(hourlyAverages);
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Internal Server Error" });
+  }
+});
+
+module.exports = router;
